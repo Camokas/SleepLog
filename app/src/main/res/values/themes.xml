@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="term_bg">#0A0D0B</color>
+    <color name="term_green">#5CF28A</color>
+
+    <style name="Theme.Sleeplog" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/term_bg</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:colorAccent">@color/term_green</item>
+    </style>
+</resources>

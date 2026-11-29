@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 11 and older: same content as data_extraction_rules.xml. -->
+<full-backup-content>
+    <include domain="database" path="sleeplog.db" />
+    <include domain="database" path="sleeplog.db-journal" />
+</full-backup-content>

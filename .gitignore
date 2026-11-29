@@ -1,0 +1,16 @@
+.toolchain/
+.gradle/
+.kotlin/
+.idea/
+*.iml
+build/
+app/build/
+local.properties
+
+# Signing material never goes into git
+keystore/
+*.jks
+*.keystore
+keystore.properties
+
+*.apk

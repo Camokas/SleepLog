@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12+: the system's own backup / phone-to-phone transfer carries the database only,
+     so local snapshot files never push the app over the backup size limit. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <include domain="database" path="sleeplog.db" />
+        <include domain="database" path="sleeplog.db-journal" />
+    </cloud-backup>
+    <device-transfer>
+        <include domain="database" path="sleeplog.db" />
+        <include domain="database" path="sleeplog.db-journal" />
+    </device-transfer>
+</data-extraction-rules>

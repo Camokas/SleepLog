@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- prompt chevron -->
+    <path
+        android:fillColor="#5CF28A"
+        android:pathData="M30,44h6v6h-6zM36,50h6v6h-6zM42,56h6v6h-6zM36,62h6v6h-6zM30,68h6v6h-6z" />
+    <!-- cursor -->
+    <path
+        android:fillColor="#5CF28A"
+        android:pathData="M53,68h24v6h-24z" />
+    <!-- big pixel z -->
+    <path
+        android:fillColor="#E6F2EA"
+        android:pathData="M56,42h18v4h-18zM68,46h4v4h-4zM64,50h4v4h-4zM60,54h4v4h-4zM56,58h18v4h-18z" />
+    <!-- small pixel z -->
+    <path
+        android:fillColor="#7C9486"
+        android:pathData="M71,31h9v2.5h-9zM75.5,33.5h2.5v2.5h-2.5zM73,36h2.5v2.5h-2.5zM71,38.5h9v-0.1h-9z" />
+</vector>
