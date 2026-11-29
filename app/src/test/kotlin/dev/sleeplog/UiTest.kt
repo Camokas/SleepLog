@@ -291,7 +291,7 @@ class UiTest {
         shot("60-editor-new")
         setRating("выспанность", 8)
         setRating("сонливость", 3)
-        rule.onNodeWithTag("note").performScrollTo().performTextInput("проверка заметки")
+        rule.onNodeWithTag("note").performScrollTo().performTextInput("спортзал вечером")
         shot("61-editor-filled")
         rule.onNodeWithTag("save").assertIsEnabled().performClick()
         waitData { entries.size == before + 1 }
@@ -300,7 +300,7 @@ class UiTest {
         assertEquals(TODAY, added.date)
         assertEquals(8, added.rested)
         assertEquals(3, added.sleepy)
-        assertEquals("проверка заметки", added.note)
+        assertEquals("спортзал вечером", added.note)
         waitFor("toast")
         shot("62-home-saved")
     }
