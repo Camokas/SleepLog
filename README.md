@@ -9,11 +9,15 @@ Log a night in a few seconds, then see charts, stability, debt and slumps.
 
 > The interface is in **Russian**, with shell-style English commands.
 
-| `home` | `add` | `plot` | `stat` | `log` |
-|:---:|:---:|:---:|:---:|:---:|
-| <img src="docs/screenshots/home.png" width="180" alt="Home screen: last night, diagnostics"> | <img src="docs/screenshots/add.png" width="180" alt="New record form with time wheels"> | <img src="docs/screenshots/plot.png" width="180" alt="Duration and sleep window charts"> | <img src="docs/screenshots/stat.png" width="180" alt="Stability score and summary"> | <img src="docs/screenshots/log.png" width="180" alt="History grouped by month"> |
+<p align="center">
+  <img src="docs/screenshots/home.png" width="260" alt="Home screen: last night, diagnostics">
+  <img src="docs/screenshots/add.png" width="260" alt="New record form with time wheels">
+  <img src="docs/screenshots/plot.png" width="260" alt="Duration and sleep window charts">
+  <img src="docs/screenshots/stat.png" width="260" alt="Stability score and summary">
+  <img src="docs/screenshots/log.png" width="260" alt="History grouped by month">
+</p>
 
-<sub>Screenshots are rendered by the test suite from generated sample data.</sub>
+<p align="center"><sub>home · new record · charts · analysis · history — rendered by the test suite from generated sample data</sub></p>
 
 ## Features
 
