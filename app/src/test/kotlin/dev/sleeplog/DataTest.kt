@@ -165,7 +165,8 @@ class DataTest {
         val safety = again.listBackups().first { it.name.contains("before-delete-all") }
         assertEquals(before.size, safety.count)
         assertEquals(before.size, again.restoreBackup(safety.name))
-        assertEquals(before, data(again).entries)
+        // Restored records are marked as new again, so only their edit times differ.
+        assertEquals(before, data(again).entries.map { it.copy(updatedAt = 1) })
     }
 
     @Test

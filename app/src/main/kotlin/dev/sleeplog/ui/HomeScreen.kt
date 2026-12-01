@@ -33,6 +33,7 @@ import dev.sleeplog.core.HomeSummary
 import dev.sleeplog.core.MIN_NIGHTS_FOR_STABILITY
 import dev.sleeplog.core.SleepEntry
 import dev.sleeplog.core.clockDiff
+import dev.sleeplog.update.Release
 import dev.sleeplog.ui.kit.BigDuration
 import dev.sleeplog.ui.kit.BlockBar
 import dev.sleeplog.ui.kit.ButtonKind
@@ -57,6 +58,13 @@ fun HomeScreen(
     onDismissNotice: () -> Unit,
     onOpenPlot: () -> Unit,
     onOpenReport: () -> Unit,
+    /** A newer version to announce, if any. */
+    update: Release?,
+    onUpdateDetails: () -> Unit,
+    onHideUpdate: () -> Unit,
+    /** Synchronisation is waiting for the user. */
+    syncAttention: String?,
+    onOpenSync: () -> Unit,
 ) {
     val c = Term.colors
     val home = state.home
@@ -72,6 +80,17 @@ fun HomeScreen(
                     TermButton("понятно", onDismissNotice, Modifier.fillMaxWidth())
                 }
             }
+        }
+        if (syncAttention != null) {
+            item(key = "sync-attention") {
+                Panel("sync", borderColor = c.warn, modifier = Modifier.testTag("sync-attention"), onClick = onOpenSync) {
+                    TText("[warn] $syncAttention", color = c.warn, size = 13.sp)
+                    TText("нажми, чтобы открыть cfg", color = c.faint, size = 11.sp)
+                }
+            }
+        }
+        if (update != null) {
+            item(key = "update") { UpdateNotice(update, onUpdateDetails, onHideUpdate) }
         }
         val last = home.last
         if (last == null) {

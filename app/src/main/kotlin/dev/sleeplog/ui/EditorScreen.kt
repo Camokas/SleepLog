@@ -30,7 +30,6 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -202,11 +201,6 @@ fun EditorScreen(
             backProgress = 0f
             throw e
         }
-    }
-
-    // The record was removed from elsewhere (e.g. an import replaced everything).
-    LaunchedEffect(state.byId) {
-        if (original != null && state.byId[original.id] == null) onClose()
     }
 
     Column(

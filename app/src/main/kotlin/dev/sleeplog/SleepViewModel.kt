@@ -25,6 +25,11 @@ import dev.sleeplog.data.RepoState
 import dev.sleeplog.data.SaveFile
 import dev.sleeplog.data.SaveFileException
 import dev.sleeplog.data.SleepRepository
+import dev.sleeplog.data.SyncChoice
+import dev.sleeplog.sync.SyncManager
+import dev.sleeplog.sync.SyncStatus
+import dev.sleeplog.update.UpdateManager
+import dev.sleeplog.update.UpdateStatus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -116,6 +121,8 @@ class SleepViewModel(
     private val clock: Clock,
     private val compute: CoroutineDispatcher,
     private val io: CoroutineDispatcher,
+    private val sync: SyncManager,
+    private val updates: UpdateManager,
 ) : AndroidViewModel(app) {
 
     @Suppress("unused") // used by the default ViewModel factory
@@ -125,6 +132,8 @@ class SleepViewModel(
         DeviceClock,
         Dispatchers.Default,
         Dispatchers.IO,
+        app.sync,
+        app.updates,
     )
 
     private data class Moment(val date: LocalDate, val hour: Int)
@@ -165,9 +174,22 @@ class SleepViewModel(
 
     private var toastCounter = 0L
 
+    val syncStatus: StateFlow<SyncStatus> = sync.status
+    val updateStatus: StateFlow<UpdateStatus> = updates.status
+
     init {
         repo.load()
+        viewModelScope.launch { sync.events.collect { show(it) } }
     }
+
+    /** The app is in front of the user: look at the date, the cloud and for a new version. */
+    fun onForeground() {
+        refreshClock()
+        sync.onForeground()
+        updates.onForeground()
+    }
+
+    fun onBackground() = sync.onBackground()
 
     /** Called when the app comes back to the foreground: the date may have changed. */
     fun refreshClock() {
@@ -217,6 +239,7 @@ class SleepViewModel(
                     updatedAt = now,
                 )
                 repo.save(entry)
+                sync.onLocalChange()
                 show("saved ✓  ${Fmt.dayMonth(entry.date)} · ${Fmt.duration(entry.duration)}")
                 true
             } catch (e: CancellationException) {
@@ -233,23 +256,69 @@ class SleepViewModel(
         // Re-read the latest version so nothing edited meanwhile is lost.
         val latest = (ui.value as? UiState.Ready)?.state?.byId?.get(entry.id) ?: return@run
         repo.save(latest.copy(sleepy = value, updatedAt = clock.millis()))
+        sync.onLocalChange()
         show("сонливость $value/10 записана", action = "undo") {
-            run("не удалось отменить") { repo.save(latest.copy(updatedAt = clock.millis())) }
+            run("не удалось отменить") {
+                repo.save(latest.copy(updatedAt = clock.millis()))
+                sync.onLocalChange()
+            }
         }
     }
 
     fun delete(id: String) = run("не удалось удалить") {
         val removed = repo.delete(id) ?: return@run
+        sync.onLocalChange()
         show("rm ${Fmt.dayMonth(removed.date)} — удалено", action = "undo") {
-            run("не удалось вернуть") { repo.save(removed.copy(updatedAt = clock.millis())) }
+            run("не удалось вернуть") {
+                repo.save(removed.copy(updatedAt = clock.millis()))
+                sync.onLocalChange()
+            }
         }
     }
 
     fun updateSettings(transform: (Settings) -> Settings) = run("настройка не сохранилась") {
         repo.updateSettings(transform)
+        // Only the sleep goal travels between devices; the rest stays on this phone.
+        sync.onLocalChange()
     }
 
     fun dismissNotice() = repo.dismissNotice()
+
+    // endregion
+
+    // region synchronisation and updates
+
+    /** [open] receives the Dropbox page to show in the browser. */
+    fun startSignIn(appKey: String, open: (String) -> Unit) {
+        viewModelScope.launch { sync.startSignIn(appKey)?.let(open) }
+    }
+
+    fun finishSignIn(code: String) {
+        viewModelScope.launch {
+            if (sync.finishSignIn(code)) show("Dropbox подключён ✓")
+        }
+    }
+
+    fun cancelSignIn() = sync.cancelSignIn()
+
+    fun disconnectDropbox() {
+        sync.disconnect()
+        show("Dropbox отключён, записи остались на телефоне")
+    }
+
+    fun syncNow() = sync.request()
+
+    fun answerSync(choice: SyncChoice) = sync.answer(choice)
+
+    fun overwriteCloud() = sync.overwriteCloud()
+
+    fun setAutoSync(enabled: Boolean) = sync.setAuto(enabled)
+
+    fun checkUpdates() = updates.check()
+
+    fun setAutoUpdate(enabled: Boolean) = updates.setAuto(enabled)
+
+    fun hideUpdate() = updates.hide()
 
     // endregion
 
@@ -295,6 +364,7 @@ class SleepViewModel(
         _importPreview.value = null
         fileTask("import не удался") {
             val result = repo.importData(preview.save, mode, withSettings)
+            sync.onLocalChange()
             show(
                 if (mode == ImportMode.MERGE) {
                     "import ✓  +${result.added} новых, ${result.updated} обновлено"
@@ -315,12 +385,14 @@ class SleepViewModel(
         _backups.value = null
         fileTask("не удалось восстановить") {
             val count = repo.restoreBackup(name)
+            sync.onLocalChange()
             show("restore ✓  ${Fmt.records(count)}")
         }
     }
 
     fun deleteAll() = fileTask("не удалось удалить") {
         repo.deleteAll()
+        sync.onLocalChange()
         show("все записи удалены (копия есть в локальных бэкапах)")
     }
 

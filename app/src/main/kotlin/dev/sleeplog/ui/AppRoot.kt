@@ -76,6 +76,7 @@ import dev.sleeplog.core.Settings
 import dev.sleeplog.data.BackupInfo
 import dev.sleeplog.data.BackupKind
 import dev.sleeplog.data.ImportMode
+import dev.sleeplog.sync.SyncProblem
 import dev.sleeplog.ui.kit.ButtonKind
 import dev.sleeplog.ui.kit.CheckLine
 import dev.sleeplog.ui.kit.ConfirmDialog
@@ -91,9 +92,7 @@ import dev.sleeplog.ui.kit.monoStyle
 import dev.sleeplog.ui.kit.rememberHaptic
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import java.time.Instant
 import java.time.LocalDate
-import java.time.ZoneId
 
 enum class Tab(val label: String, val icon: String) {
     HOME("home", "~"),
@@ -117,10 +116,10 @@ fun AppRoot(vm: SleepViewModel) {
     val ui by vm.ui.collectAsStateWithLifecycle()
     val settings = (ui as? UiState.Ready)?.state?.settings ?: Settings()
 
-    // The day may have changed while the app was in the background.
+    // Coming to the front: the day may have changed, and this is the moment to sync.
     LifecycleResumeEffect(vm) {
-        vm.refreshClock()
-        onPauseOrDispose { }
+        vm.onForeground()
+        onPauseOrDispose { vm.onBackground() }
     }
 
     TermTheme(settings.accent, UiPrefs(settings.animations, settings.haptics)) {
@@ -188,6 +187,13 @@ private fun Main(vm: SleepViewModel, state: ReadyState) {
     val preview by vm.importPreview.collectAsStateWithLifecycle()
     val backups by vm.backups.collectAsStateWithLifecycle()
     val window by vm.window.collectAsStateWithLifecycle()
+    val sync by vm.syncStatus.collectAsStateWithLifecycle()
+    val update by vm.updateStatus.collectAsStateWithLifecycle()
+    var signInShown by rememberSaveable { mutableStateOf(false) }
+    var questionShown by rememberSaveable { mutableStateOf(false) }
+    var updateShown by rememberSaveable { mutableStateOf(false) }
+    var confirmDisconnect by rememberSaveable { mutableStateOf(false) }
+    var confirmOverwrite by rememberSaveable { mutableStateOf(false) }
 
     val openNew: (LocalDate) -> Unit = { route = EditorRoute.new(it) }
     val openEdit: (String) -> Unit = { route = EditorRoute.edit(it) }
@@ -227,6 +233,32 @@ private fun Main(vm: SleepViewModel, state: ReadyState) {
         )
     }
 
+    val open: (String) -> Unit = { url ->
+        if (!openLink(context, url)) vm.show("error: не нашлось браузера, чтобы открыть ссылку", isError = true)
+    }
+    val syncActions = remember(vm) {
+        SyncActions(
+            connect = { signInShown = true },
+            cancelSignIn = vm::cancelSignIn,
+            syncNow = vm::syncNow,
+            resolve = { questionShown = true },
+            setAuto = vm::setAutoSync,
+            overwriteCloud = { confirmOverwrite = true },
+            disconnect = { confirmDisconnect = true },
+        )
+    }
+    val updateActions = remember(vm) {
+        UpdateActions(check = vm::checkUpdates, setAuto = vm::setAutoUpdate, details = { updateShown = true })
+    }
+    // Signed in: close the dialog, even if the screen was recreated while connecting.
+    LaunchedEffect(sync.linked, sync.signingIn) {
+        if (sync.linked && !sync.signingIn && sync.problem != SyncProblem.REAUTH) signInShown = false
+    }
+    // A sync that needs an answer asks straight away, unless a form is being filled in.
+    LaunchedEffect(sync.question?.rev, route == null) {
+        if (sync.question != null && route == null) questionShown = true
+    }
+
     BackHandler(enabled = route == null && pager.currentPage != 0) { goTo(Tab.HOME) }
 
     Box(Modifier.fillMaxSize()) {
@@ -253,6 +285,13 @@ private fun Main(vm: SleepViewModel, state: ReadyState) {
                         onDismissNotice = vm::dismissNotice,
                         onOpenPlot = { goTo(Tab.PLOT) },
                         onOpenReport = { goTo(Tab.STAT) },
+                        update = update.notice,
+                        onUpdateDetails = { updateShown = true },
+                        onHideUpdate = vm::hideUpdate,
+                        syncAttention = if (sync.needsAttention) {
+                            sync.message ?: "синхронизация ждёт решения"
+                        } else null,
+                        onOpenSync = { goTo(Tab.CONFIG) },
                     )
                     Tab.LOG -> LogScreen(state, openNew, openEdit)
                     Tab.PLOT -> PlotScreen(state, openNew, openEdit)
@@ -260,7 +299,16 @@ private fun Main(vm: SleepViewModel, state: ReadyState) {
                         val report by vm.report.collectAsStateWithLifecycle()
                         ReportScreen(state, report, window, vm::setReportWindow, openEdit)
                     }
-                    Tab.CONFIG -> ConfigScreen(state, busy, vm::updateSettings, actions)
+                    Tab.CONFIG -> ConfigScreen(
+                        state = state,
+                        busy = busy,
+                        onSettings = vm::updateSettings,
+                        actions = actions,
+                        sync = sync,
+                        syncActions = syncActions,
+                        update = update,
+                        updateActions = updateActions,
+                    )
                 }
             }
             AnimatedVisibility(
@@ -283,7 +331,7 @@ private fun Main(vm: SleepViewModel, state: ReadyState) {
                     )
                 }
             }
-            TabBar(pager, goTo)
+            TabBar(pager, goTo, badge = sync.needsAttention || update.notice != null)
         }
 
         val shown = route
@@ -325,11 +373,62 @@ private fun Main(vm: SleepViewModel, state: ReadyState) {
         )
     }
 
-    preview?.let { ImportDialog(it, vm::confirmImport, vm::cancelImport) }
+    preview?.let { ImportDialog(it, sync.linked, vm::confirmImport, vm::cancelImport) }
+    if (signInShown) {
+        SyncSetupDialog(
+            status = sync,
+            onStart = { key -> vm.startSignIn(key, open) },
+            onFinish = vm::finishSignIn,
+            onOpenAppsPage = open,
+            onDismiss = { signInShown = false },
+        )
+    }
+    val question = sync.question
+    if (questionShown && question != null) {
+        SyncQuestionDialog(
+            question = question,
+            onAnswer = {
+                questionShown = false
+                vm.answerSync(it)
+            },
+            onDismiss = { questionShown = false },
+        )
+    }
+    val release = update.available
+    if (updateShown && release != null) {
+        UpdateDialog(release, onDownload = open, onDismiss = { updateShown = false })
+    }
+    if (confirmDisconnect) {
+        ConfirmDialog(
+            title = "disconnect",
+            message = "Отключить Dropbox? Записи на телефоне и файл в Dropbox останутся, но перестанут обновляться.",
+            confirm = "отключить",
+            onConfirm = {
+                confirmDisconnect = false
+                vm.disconnectDropbox()
+            },
+            onDismiss = { confirmDisconnect = false },
+        )
+    }
+    if (confirmOverwrite) {
+        ConfirmDialog(
+            title = "overwrite",
+            message = "Заменить файл в Dropbox данными этого телефона (${Fmt.records(state.data.entries.size)})? " +
+                "Прежние версии файла Dropbox хранит в истории версий.",
+            confirm = "заменить",
+            danger = true,
+            onConfirm = {
+                confirmOverwrite = false
+                vm.overwriteCloud()
+            },
+            onDismiss = { confirmOverwrite = false },
+        )
+    }
     backups?.let { BackupsDialog(it, vm::restoreBackup, vm::closeBackups) }
     if (confirmWipe) {
         WipeDialog(
             count = state.data.entries.size,
+            synced = sync.linked,
             onConfirm = {
                 confirmWipe = false
                 vm.deleteAll()
@@ -340,7 +439,7 @@ private fun Main(vm: SleepViewModel, state: ReadyState) {
 }
 
 @Composable
-private fun TabBar(pager: PagerState, onSelect: (Tab) -> Unit) {
+private fun TabBar(pager: PagerState, onSelect: (Tab) -> Unit, badge: Boolean) {
     val c = Term.colors
     val haptic = rememberHaptic()
     Column(Modifier.fillMaxWidth().background(c.panel)) {
@@ -374,7 +473,13 @@ private fun TabBar(pager: PagerState, onSelect: (Tab) -> Unit) {
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center,
                     ) {
-                        TText(tab.icon, color = if (selected) c.accent else c.faint, size = 13.sp, bold = true, maxLines = 1)
+                        Row {
+                            TText(tab.icon, color = if (selected) c.accent else c.faint, size = 13.sp, bold = true, maxLines = 1)
+                            // Something on the settings screen wants attention.
+                            if (badge && tab == Tab.CONFIG) {
+                                TText("●", color = c.warn, size = 9.sp, modifier = Modifier.testTag("cfg-badge"))
+                            }
+                        }
                         TText(tab.label, color = if (selected) c.accent else c.dim, size = 11.sp, maxLines = 1)
                     }
                 }
@@ -432,6 +537,7 @@ private fun ToastHost(toast: Toast?, onShown: (Long) -> Unit, modifier: Modifier
 @Composable
 private fun ImportDialog(
     preview: ImportPreview,
+    synced: Boolean,
     onImport: (ImportMode, Boolean) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -443,7 +549,8 @@ private fun ImportDialog(
         ConfirmDialog(
             title = "replace",
             message = "Все текущие записи (${preview.currentCount}) будут заменены записями из файла " +
-                "(${save.entries.size}). Копия текущих останется в локальных бэкапах.",
+                "(${save.entries.size}). Копия текущих останется в локальных бэкапах." +
+                if (synced) " Замена уйдёт и в Dropbox." else "",
             confirm = "заменить",
             danger = true,
             onConfirm = { onImport(ImportMode.REPLACE, settings) },
@@ -544,28 +651,33 @@ private fun BackupsDialog(backups: List<BackupInfo>, onRestore: (String) -> Unit
     }
 }
 
-private fun stamp(millis: Long): String {
-    val t = Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault()).toLocalDateTime()
-    return "${Fmt.fullDate(t.toLocalDate())} ${Fmt.time(t.hour * 60 + t.minute)}"
-}
-
 private fun kindName(backup: BackupInfo): String = when {
     backup.kind == BackupKind.AUTO -> "автокопия за день"
     backup.name.contains("before-import") -> "перед импортом"
     backup.name.contains("before-restore") -> "перед восстановлением"
     backup.name.contains("before-delete-all") -> "перед удалением всего"
+    backup.name.contains("before-sync") -> "перед синхронизацией"
     else -> "страховочный"
 }
 
 /** Wiping everything asks to type the command, so it cannot happen by accident. */
 @Composable
-private fun WipeDialog(count: Int, onConfirm: () -> Unit, onDismiss: () -> Unit) {
+private fun WipeDialog(count: Int, synced: Boolean, onConfirm: () -> Unit, onDismiss: () -> Unit) {
     val c = Term.colors
     var typed by rememberSaveable { mutableStateOf("") }
     TermDialog("rm -rf", onDismiss, borderColor = c.err) {
         TText("Будут удалены все записи (${count}). Настройки останутся.", size = 14.sp)
         Spacer(Modifier.height(6.dp))
         TText("Копия сохранится в локальных бэкапах.", color = c.dim, size = 12.sp)
+        if (synced) {
+            Spacer(Modifier.height(6.dp))
+            TText(
+                "[warn] Dropbox подключён: удаление дойдёт и до облака с другими устройствами. " +
+                    "Если записей много, синхронизация сначала переспросит.",
+                color = c.warn,
+                size = 12.sp,
+            )
+        }
         Spacer(Modifier.height(12.dp))
         TText("Для подтверждения набери  rm", size = 13.sp)
         Spacer(Modifier.height(6.dp))

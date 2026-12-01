@@ -75,10 +75,17 @@ class SleepDatabase(
         )
         db.execSQL("CREATE INDEX entries_date ON entries(date)")
         db.execSQL("CREATE TABLE meta(key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)")
+        createTombstones(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // Future schema changes go here as additive, transactional steps. Never drop user data.
+        // Additive steps only, run by Android inside one transaction. Never drop user data.
+        if (oldVersion < 2) createTombstones(db)
+    }
+
+    /** Version 2: remembered deletions, needed to synchronise between devices. */
+    private fun createTombstones(db: SQLiteDatabase) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS tombstones(id TEXT PRIMARY KEY NOT NULL, deleted INTEGER NOT NULL)")
     }
 
     /** True when SQLite's own consistency check passes. */
@@ -92,6 +99,13 @@ class SleepDatabase(
             val list = ArrayList<SleepEntry>(c.count)
             while (c.moveToNext()) readEntry(c)?.let(list::add)
             list
+        }
+
+    fun loadTombstones(): Map<String, Long> =
+        readableDatabase.rawQuery("SELECT id, deleted FROM tombstones", null).use { c ->
+            val map = HashMap<String, Long>(c.count)
+            while (c.moveToNext()) map[c.getString(0)] = c.getLong(1)
+            map
         }
 
     fun loadMeta(): Map<String, String> =
@@ -139,6 +153,27 @@ class SleepDatabase(
             db.delete("entries", null, null)
         }
 
+        fun putTombstone(id: String, deletedAt: Long) {
+            val values = ContentValues().apply {
+                put("id", id)
+                put("deleted", deletedAt)
+            }
+            db.insertWithOnConflict("tombstones", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+                .also { if (it == -1L) throw SQLiteException("insert failed") }
+        }
+
+        fun removeTombstone(id: String) {
+            db.delete("tombstones", "id = ?", arrayOf(id))
+        }
+
+        fun clearTombstones() {
+            db.delete("tombstones", null, null)
+        }
+
+        fun removeMeta(key: String) {
+            db.delete("meta", "key = ?", arrayOf(key))
+        }
+
         fun putMeta(key: String, value: String) {
             val values = ContentValues().apply {
                 put("key", key)
@@ -150,7 +185,7 @@ class SleepDatabase(
     }
 
     companion object {
-        const val SCHEMA_VERSION = 1
+        const val SCHEMA_VERSION = 2
         private const val COLUMNS = "id, date, bed, wake, rested, sleepy, note, created, updated"
 
         /** One bad row is skipped rather than breaking the whole log. */
@@ -171,19 +206,22 @@ class SleepDatabase(
         }
 
         /** Reads whatever rows can still be read from a damaged database file. */
-        fun salvage(file: File): List<SleepEntry> {
+        fun salvage(file: File): Pair<List<SleepEntry>, Map<String, Long>> {
             val found = ArrayList<SleepEntry>()
-            try {
-                // The no-op handler keeps the file exactly as it is.
-                SQLiteDatabase.openDatabase(file.path, null, SQLiteDatabase.OPEN_READONLY) { }.use { db ->
-                    db.rawQuery("SELECT $COLUMNS FROM entries", null).use { c ->
-                        while (c.moveToNext()) readEntry(c)?.let(found::add)
+            val removed = HashMap<String, Long>()
+            fun read(query: String, row: (Cursor) -> Unit) {
+                try {
+                    // The no-op handler keeps the file exactly as it is.
+                    SQLiteDatabase.openDatabase(file.path, null, SQLiteDatabase.OPEN_READONLY) { }.use { db ->
+                        db.rawQuery(query, null).use { c -> while (c.moveToNext()) row(c) }
                     }
+                } catch (e: Exception) {
+                    // Keep what was read before the damaged page.
                 }
-            } catch (e: Exception) {
-                // Keep what was read before the damaged page.
             }
-            return found
+            read("SELECT $COLUMNS FROM entries") { c -> readEntry(c)?.let(found::add) }
+            read("SELECT id, deleted FROM tombstones") { c -> removed[c.getString(0)] = c.getLong(1) }
+            return found to removed
         }
     }
 }

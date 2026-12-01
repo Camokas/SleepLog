@@ -37,6 +37,13 @@ class BackupStore(private val dir: File) {
         prune("safety-", KEEP_SAFETY, target.name)
     }
 
+    /** Made before synchronisation overwrites or removes something; has its own limit. */
+    fun writeSync(json: String, now: LocalDateTime) {
+        val target = File(dir, "sync-${STAMP.format(now)}-before-sync.json")
+        write(target, json)
+        prune("sync-", KEEP_SYNC, target.name)
+    }
+
     /** Newest first. */
     fun list(): List<BackupInfo> = files()
         .map { f ->
@@ -95,6 +102,7 @@ class BackupStore(private val dir: File) {
     companion object {
         const val KEEP_AUTO = 14
         const val KEEP_SAFETY = 10
+        const val KEEP_SYNC = 5
         private val STAMP: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss-SSS")
     }
 }

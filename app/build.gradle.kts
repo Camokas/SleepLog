@@ -22,11 +22,18 @@ android {
     buildToolsVersion = "37.0.0"
 
     defaultConfig {
-        applicationId = "dev.sleeplog"
+        // Changed in 1.1.0 together with the signing key, so that it installs next to 1.0.0
+        // and the log can be moved across before the old app is removed.
+        applicationId = "io.github.camokas.sleeplog"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
+        // Optional App key of a Dropbox app (a public identifier, not a secret).
+        // Without it the key is typed in on the sync screen.
+        val dropboxKey = providers.gradleProperty("sleeplog.dropboxAppKey").getOrElse("")
+        require(dropboxKey.matches(Regex("[A-Za-z0-9]*"))) { "sleeplog.dropboxAppKey must be letters and digits" }
+        buildConfigField("String", "DROPBOX_APP_KEY", "\"$dropboxKey\"")
     }
 
     androidResources {

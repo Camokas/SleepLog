@@ -37,6 +37,8 @@ import dev.sleeplog.core.Accent
 import dev.sleeplog.core.Fmt
 import dev.sleeplog.core.Settings
 import dev.sleeplog.core.durationBetween
+import dev.sleeplog.sync.SyncStatus
+import dev.sleeplog.update.UpdateStatus
 import dev.sleeplog.ui.kit.ButtonKind
 import dev.sleeplog.ui.kit.CheckLine
 import dev.sleeplog.ui.kit.Chip
@@ -67,6 +69,10 @@ fun ConfigScreen(
     busy: Boolean,
     onSettings: ((Settings) -> Settings) -> Unit,
     actions: DataActions,
+    sync: SyncStatus,
+    syncActions: SyncActions,
+    update: UpdateStatus,
+    updateActions: UpdateActions,
 ) {
     val c = Term.colors
     val settings = state.settings
@@ -108,6 +114,8 @@ fun ConfigScreen(
                 )
             }
         }
+        item(key = "sync") { SyncPanel(sync, syncActions) }
+        item(key = "updates") { UpdatePanel(update, updateActions) }
         item(key = "ui") {
             Panel("интерфейс") {
                 TText("цвет", color = c.dim, size = 12.sp)
@@ -157,7 +165,7 @@ fun ConfigScreen(
         }
         item(key = "about") {
             TText(
-                "sleeplog v${BuildConfig.VERSION_NAME}\nбез интернета · без разрешений · без фоновой работы\nшрифт JetBrains Mono (OFL)",
+                "sleeplog v${BuildConfig.VERSION_NAME}\nбез фоновой работы · интернет только для обновлений и Dropbox\nшрифт JetBrains Mono (OFL)",
                 color = c.faint,
                 size = 11.sp,
                 align = TextAlign.Center,

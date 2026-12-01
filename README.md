@@ -3,11 +3,15 @@
 A sleep diary for Android that looks like a terminal.
 Log a night in a few seconds, then see charts, stability, debt and slumps.
 
-**No internet. No permissions. No background work.** · Android 8.0+ · ~1.6 MB
+**No background work. No ads, no analytics, no account.** · Android 8.0+ · ~1.6 MB
 
 **[⬇ Download the latest APK](https://github.com/Camokas/SleepLog/releases/latest)**
 
 > The interface is in **Russian**, with shell-style English commands.
+
+> **Coming from 1.0.0?** 1.1.0 is signed with a new key and installs as a separate app.
+> In the old app: `cfg → export`. In the new one: `cfg → import`. Check that your records are
+> there, then uninstall the old app.
 
 <p align="center">
   <img src="docs/screenshots/home.png" width="260" alt="Home screen: last night, diagnostics">
@@ -32,6 +36,10 @@ Log a night in a few seconds, then see charts, stability, debt and slumps.
 - Stability score, sleep regularity index, sleep debt, social jetlag, streaks
 - Slump periods, and how sleep length and bedtime relate to how you feel
 
+**Sync and updates**
+- Optional two-way sync through your own Dropbox, set up like Obsidian's Remotely Save
+- A reminder when a newer release appears on GitHub, with the notes and a download link
+
 **Comfort**
 - Four accent colours, animations and haptics you can turn off
 - Stays responsive with years of records
@@ -45,9 +53,46 @@ Log a night in a few seconds, then see charts, stability, debt and slumps.
 - Export to a readable JSON file (verified after writing) or to CSV.
   Import can **merge** with the current log or **replace** it.
 - Android's own backup, if enabled on your phone, may copy the database to your Google account
-  or move it to a new device. The system does that; the app itself has no network access.
+  or move it to a new device. The system does that. Dropbox keys are never part of it.
 
-Local snapshots disappear when the app is uninstalled, so keep an exported file somewhere safe.
+Local snapshots disappear when the app is uninstalled, so keep an exported file or Dropbox
+sync as a second copy.
+
+## Network
+
+The only permission is `INTERNET`, used while the app is open for two things:
+
+| What | When | Sent |
+|---|---|---|
+| `api.github.com`, latest release | on opening, at most every 6 hours, or on demand; can be switched off | nothing about you |
+| Dropbox, one file | only after you connect it: on opening, after changes, on demand | your sleep log, to your own account |
+
+## Dropbox sync
+
+Sync uses a Dropbox app that you own, so no third party sits in between. Once, in three minutes:
+
+1. Open <https://www.dropbox.com/developers/apps> and press **Create app**.
+2. Choose **Scoped access**, then **App folder**, and give it any name.
+3. On **Permissions**, enable `files.content.read` and `files.content.write`, then **Submit**.
+4. On **Settings**, copy the **App key**. The app secret is not needed.
+
+In SleepLog: `cfg → подключить Dropbox`, paste the key, press **1**, allow access, paste the
+code Dropbox shows, press **2**. The file is `Apps/<your app name>/sleeplog-sync.json`.
+
+How it protects the log:
+
+- Records are merged one by one: the later edit wins, deletions travel too, and the same night
+  entered on two phones becomes one.
+- The cloud file is only replaced if it is still the version just read. If another phone wrote
+  in between, the sync starts over.
+- If more than half of the records (and at least 5) would be overwritten or removed on either
+  side, nothing happens until you choose which side is right.
+- A snapshot is taken before a sync changes or removes anything on the phone.
+- An unreadable or newer-format cloud file is never overwritten without asking.
+- Closed means closed: there are no timers or background jobs.
+
+The file in Dropbox is not encrypted. Signing in uses OAuth 2 with PKCE; the keys are stored
+on the phone, encrypted with the Android Keystore.
 
 <details>
 <summary>Save file format</summary>
@@ -58,6 +103,8 @@ Local snapshots disappear when the app is uninstalled, so keep an exported file 
   "version": 1,
   "exportedAt": "2026-11-29T10:00:00",
   "settings": { "targetBed": "23:00", "targetWake": "07:00" },
+  "goalUpdated": 0,
+  "deleted": [{"id":"b2","at":1795975200000}],
   "count": 1,
   "entries": [
     {"id":"a1","date":"2026-11-29","bed":"23:40","wake":"07:15","rested":7,"sleepy":null,"note":"","created":0,"updated":0}
@@ -65,7 +112,9 @@ Local snapshots disappear when the app is uninstalled, so keep an exported file 
 }
 ```
 
-`date` is the day you woke up. `sleepy` and `rested` are `0..10` or `null`.
+`date` is the day you woke up. `sleepy` and `rested` are `0..10` or `null`. `deleted` and
+`goalUpdated` are used by sync and are optional. The Dropbox file has the same format, so it can
+also be imported by hand.
 
 </details>
 
@@ -93,6 +142,8 @@ Point `ANDROID_HOME` at the SDK, then:
 ```
 
 The APK appears in `app/build/outputs/apk/debug/`.
+
+To build your Dropbox App key into the app, add `-Psleeplog.dropboxAppKey=<key>`.
 
 ```bash
 ./gradlew testDebugUnitTest                                   # tests
@@ -127,10 +178,13 @@ Kotlin and Jetpack Compose with a custom terminal-style UI kit (no Material), ch
 
 ```
 app/src/main/kotlin/dev/sleeplog/
-  core/   model, statistics, analysis (pure Kotlin)
-  data/   database, save file, backups
-  ui/     screens, charts, terminal widgets
-app/src/test/   logic, storage and UI tests (JUnit, Robolectric, Roborazzi)
+  core/    model, statistics, merging (pure Kotlin)
+  data/    database, save file, backups
+  sync/    Dropbox sign-in, API client, sync engine
+  update/  release check
+  net/     HttpURLConnection wrapper
+  ui/      screens, charts, terminal widgets
+app/src/test/   logic, storage, sync and UI tests (JUnit, Robolectric, Roborazzi)
 ```
 
 ## License

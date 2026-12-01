@@ -15,6 +15,8 @@ import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.test.core.app.ApplicationProvider
 import dev.sleeplog.data.RepoState
+import dev.sleeplog.net.HttpTransport
+import dev.sleeplog.sync.TokenVault
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -24,9 +26,15 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
-/** The real activity with the real application class and the default ViewModel factory. */
+/** The real application, but without a network or the device keystore. */
+class OfflineSleepApp : SleepApp() {
+    override fun createTransport(): HttpTransport = OfflineTransport
+    override fun createVault(): TokenVault = MemoryVault()
+}
+
+/** The real activity with the real application wiring and the default ViewModel factory. */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], qualifiers = "w393dp-h851dp-xxhdpi")
+@Config(sdk = [35], application = OfflineSleepApp::class, qualifiers = "w393dp-h851dp-xxhdpi")
 class ActivityTest {
     @get:Rule
     val rule = createAndroidComposeRule<MainActivity>()

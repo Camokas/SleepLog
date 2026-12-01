@@ -43,7 +43,3 @@ fun mergeEntries(current: List<SleepEntry>, incoming: List<SleepEntry>): MergeRe
     }
     return MergeResult(byId.values.sortedWith(ENTRY_ORDER), added, updated, unchanged)
 }
-
-private fun sameContent(a: SleepEntry, b: SleepEntry): Boolean =
-    a.date == b.date && a.bed == b.bed && a.wake == b.wake &&
-        a.rested == b.rested && a.sleepy == b.sleepy && a.note == b.note

@@ -36,6 +36,10 @@ import dev.sleeplog.data.ImportMode
 import dev.sleeplog.data.RepoState
 import dev.sleeplog.data.SaveFile
 import dev.sleeplog.data.SleepRepository
+import dev.sleeplog.sync.DropboxClient
+import dev.sleeplog.sync.DropboxEndpoints
+import dev.sleeplog.sync.SyncManager
+import dev.sleeplog.update.UpdateManager
 import dev.sleeplog.ui.AppRoot
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -89,7 +93,7 @@ class UiTest {
                 repo.importData(dev.sleeplog.data.ParsedSave(history, null, 0, null), ImportMode.REPLACE, false)
             }
         }
-        vm = SleepViewModel(context, repo, clock, Dispatchers.Default, Dispatchers.IO)
+        vm = viewModel()
         recordToasts()
         rule.setContent { AppRoot(vm) }
         waitFor("tab:home")
@@ -97,8 +101,41 @@ class UiTest {
         rule.waitForIdle()
     }
 
+    /** Replaced by tests that need a Dropbox or a GitHub to talk to. */
+    private var dropbox: FakeDropbox? = null
+    private var vault: MemoryVault = MemoryVault()
+    private val github = CannedTransport(code = 404)
+
+    private fun viewModel(): SleepViewModel {
+        for (name in listOf("sync-ui", "updates-ui")) {
+            context.getSharedPreferences(name, android.content.Context.MODE_PRIVATE).edit().clear().apply()
+        }
+        val fake = dropbox
+        val client = DropboxClient(
+            fake?.transport ?: OfflineTransport,
+            vault,
+            clock,
+            fake?.endpoints ?: DropboxEndpoints(),
+            pause = {},
+        )
+        sync = SyncManager(
+            repo, client,
+            context.getSharedPreferences("sync-ui", android.content.Context.MODE_PRIVATE),
+            scope, clock, Dispatchers.IO, debounceMillis = 100,
+        )
+        val updates = UpdateManager(
+            github,
+            context.getSharedPreferences("updates-ui", android.content.Context.MODE_PRIVATE),
+            scope, clock, Dispatchers.IO, current = "1.1.0",
+        )
+        return SleepViewModel(context, repo, clock, Dispatchers.Default, Dispatchers.IO, sync, updates)
+    }
+
+    private lateinit var sync: SyncManager
+
     @After
     fun tearDown() {
+        dropbox?.close()
         runBlocking { repo.close() }
         scope.cancel()
     }
@@ -106,11 +143,11 @@ class UiTest {
     private val entries get() = (repo.state.value as RepoState.Ready).data.entries
 
     private fun waitFor(tag: String) {
-        rule.waitUntil(15_000) { rule.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty() }
+        rule.waitUntil(15_000) { rule.onAllNodesWithTag(tag, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
     }
 
     private fun waitGone(tag: String) {
-        rule.waitUntil(15_000) { rule.onAllNodesWithTag(tag).fetchSemanticsNodes().isEmpty() }
+        rule.waitUntil(15_000) { rule.onAllNodesWithTag(tag, useUnmergedTree = true).fetchSemanticsNodes().isEmpty() }
     }
 
     private fun waitData(condition: () -> Boolean) {
@@ -435,14 +472,16 @@ class UiTest {
         screenShot("70-import-dialog")
         rule.onNodeWithTag("merge").performClick()
         waitData { entries.size == original.size }
-        assertEquals(original, entries)
+        // Records that had been deleted come back marked as new, so only edit times differ.
+        assertEquals(original.map { it.copy(updatedAt = 0) }, entries.map { it.copy(updatedAt = 0) })
+        val restored = entries
 
         val broken = File(context.cacheDir, "broken.json").apply { writeText("{ nope") }
         waitData { !vm.busy.value }
         rule.runOnIdle { vm.prepareImport(Uri.fromFile(broken)) }
         waitData { toasts.any { it.isError } }
         assertNull(vm.importPreview.value)
-        assertEquals(original, entries)
+        assertEquals(restored, entries)
     }
 
     @Test
@@ -465,6 +504,7 @@ class UiTest {
         rule.onNodeWithText("вернуть").performClick()
         waitData { entries.size == before }
     }
+
 
     @Test
     fun closeButtonOnAnEditedFormAsksFirst() {
@@ -549,6 +589,130 @@ class UiTest {
     }
 
     @Test
+    fun updateIsAnnouncedAndCanBeSkipped() {
+        github.code = 200
+        github.body = releaseJson("v1.2.0")
+        launch(history = sampleHistory(30))
+        waitData { vm.updateStatus.value.notice != null }
+        waitFor("update-notice")
+        waitFor("cfg-badge")
+        shot("14-home-update")
+        rule.onNodeWithText("подробнее").performClick()
+        screenShot("73-update-dialog")
+        rule.onNodeWithTag("update-download").performClick()
+        rule.waitForIdle()
+        val intent = org.robolectric.Shadows.shadowOf(context).nextStartedActivity
+        assertEquals(
+            "https://github.com/Camokas/SleepLog/releases/download/v1.2.0/sleeplog.apk",
+            intent.dataString,
+        )
+        rule.onNodeWithText("позже").performClick()
+        rule.onNodeWithText("пропустить").performClick()
+        waitGone("update-notice")
+        waitGone("cfg-badge")
+        tab("cfg")
+        scrollTo("проверить обновления")
+        shot("55-cfg-update")
+        rule.onNodeWithTag("update-check").performClick()
+        waitData { vm.updateStatus.value.message != null && !vm.updateStatus.value.checking }
+        waitFor("cfg-badge")
+    }
+
+    @Test
+    fun connectingDropboxThroughTheScreen() {
+        val fake = FakeDropbox().also { dropbox = it }
+        launch(history = sampleHistory(15))
+        tab("cfg")
+        scrollTo("подключить Dropbox")
+        shot("56-cfg-sync-off")
+        rule.onNodeWithTag("dropbox-connect").performClick()
+        rule.onNodeWithTag("app-key").performTextInput("testappkey12345")
+        screenShot("74-auth-dialog")
+        rule.onNodeWithTag("auth-open").performScrollTo().performClick()
+        waitData { vm.syncStatus.value.signingIn && !vm.syncStatus.value.busy }
+        val url = org.robolectric.Shadows.shadowOf(context).nextStartedActivity.dataString!!
+        fake.challenge = url.substringAfter("code_challenge=").substringBefore('&')
+        rule.onNodeWithTag("auth-code").performScrollTo().performTextInput("good-code")
+        rule.onNodeWithTag("auth-finish").performScrollTo().performClick()
+        waitData { vm.syncStatus.value.linked && vm.syncStatus.value.lastSyncAt != null && !vm.syncStatus.value.busy }
+        waitGone("auth-code")
+        rule.onNodeWithTag("sync-line").assertExists()
+        scrollTo("отключить Dropbox")
+        shot("57-cfg-sync-on")
+        assertEquals(entries, SaveFile.decode(String(fake.file!!)).entries)
+
+        // A record added on the phone reaches Dropbox by itself.
+        val before = entries.size
+        tab("home")
+        rule.onNodeWithTag("new-log").performClick()
+        waitFor("editor")
+        rule.onNodeWithTag("date").performClick()
+        rule.onNodeWithText("сегодня").performClick()
+        rule.onNodeWithTag("save").performClick()
+        rule.waitForIdle()
+        if (rule.onAllNodes(hasText("сохранить")).fetchSemanticsNodes().isNotEmpty()) {
+            rule.onNodeWithText("сохранить").performClick()
+        }
+        waitData { entries.size == before + 1 }
+        waitData { SaveFile.decode(String(fake.file!!)).entries.size == before + 1 }
+
+        tab("cfg")
+        scrollTo("отключить Dropbox")
+        rule.onNodeWithText("отключить Dropbox").performClick()
+        rule.onNodeWithText("отключить").performClick()
+        waitData { !vm.syncStatus.value.linked }
+        assertEquals(before + 1, entries.size)
+    }
+
+    @Test
+    @Config(qualifiers = "w320dp-h640dp-xhdpi", fontScale = 1.3f)
+    fun syncAndUpdatesOnASmallScreen() {
+        val fake = FakeDropbox().also { dropbox = it }
+        github.code = 200
+        github.body = releaseJson("v1.2.0")
+        launch(history = sampleHistory(10))
+        waitData { vm.updateStatus.value.notice != null }
+        waitFor("update-notice")
+        shot("88-small-update")
+        tab("cfg")
+        scrollTo("подключить Dropbox")
+        shot("89-small-sync")
+        rule.onNodeWithTag("dropbox-connect").performClick()
+        screenShot("89b-small-auth")
+        rule.onNodeWithTag("auth-finish").performScrollTo()
+        screenShot("89c-small-auth-bottom")
+        assertTrue(fake.file == null)
+    }
+
+    @Test
+    fun largeSyncChangeIsPutToTheUser() {
+        val fake = FakeDropbox().also { dropbox = it }
+        vault = fake.signedInVault()
+        launch(history = sampleHistory(20))
+        waitData { fake.file != null && !vm.syncStatus.value.busy }
+        val count = entries.size
+        // Someone replaced the cloud copy: every record is marked deleted.
+        val gone = entries.associate { it.id to clock.millis() + 1000 }
+        fake.put(SaveFile.encode(emptyList(), dev.sleeplog.core.Settings(), deleted = gone).toByteArray())
+        rule.runOnIdle { vm.syncNow() }
+        waitData { vm.syncStatus.value.question != null && !vm.syncStatus.value.busy }
+        waitFor("choice-phone")
+        screenShot("75-sync-question")
+        assertEquals(count, entries.size)
+        rule.onNodeWithText("не сейчас").performClick()
+        waitFor("sync-attention")
+        shot("15-home-sync-attention")
+        rule.onNodeWithTag("sync-attention").performClick()
+        scrollTo("разобраться")
+        shot("58-cfg-sync-question")
+        rule.onNodeWithTag("sync-resolve").performClick()
+        rule.onNodeWithTag("choice-phone").performScrollTo().performClick()
+        waitData { vm.syncStatus.value.question == null && !vm.syncStatus.value.busy }
+        waitData { SaveFile.decode(String(fake.file!!)).entries.size == count }
+        assertEquals(count, entries.size)
+    }
+
+    @Test
     fun swipingBetweenTabs() {
         launch()
         rule.onNodeWithTag("tab:home").assertIsDisplayed()
@@ -590,7 +754,7 @@ class UiTest {
             repo.state.first { it is RepoState.Ready }
             repo.save(entry(rested = 7))
         }
-        vm = SleepViewModel(context, repo, clock, Dispatchers.Default, Dispatchers.IO)
+        vm = viewModel()
         rule.setContent { AppRoot(vm) }
         fun settle() = repeat(40) { rule.mainClock.advanceTimeBy(100); Thread.sleep(10) }
         settle()

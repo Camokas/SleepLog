@@ -2,7 +2,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- Intentionally no permissions, services, receivers or background jobs. -->
+    <!-- The only permission: checking GitHub for updates and optional Dropbox sync, both
+         only while the app is open. Intentionally no services, receivers or background jobs. -->
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <application
         android:name=".SleepApp"

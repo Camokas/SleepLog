@@ -22,23 +22,43 @@ data class ParsedSave(
     /** Records in the file that were broken and left out. */
     val skipped: Int,
     val exportedAt: String?,
+    /** Remembered deletions (id → time); absent in files from version 1.0. */
+    val deleted: Map<String, Long> = emptyMap(),
+    /** When the sleep goal was last changed; 0 if unknown. */
+    val goalUpdatedAt: Long = 0,
 )
 
 /**
  * The save file: plain UTF-8 JSON, one record per line, readable and editable by hand.
- * The same format is used for exports and for the automatic local backups.
+ * The same format is used for exports, for the automatic local backups and for the file
+ * kept in Dropbox. Version 1.0 of the app reads it too and ignores the newer fields.
  */
 object SaveFile {
     const val FORMAT = "sleeplog"
     const val VERSION = 1
 
-    fun encode(entries: List<SleepEntry>, settings: Settings, now: LocalDateTime = LocalDateTime.now()): String {
-        val sb = StringBuilder(256 + entries.size * 190)
+    fun encode(
+        entries: List<SleepEntry>,
+        settings: Settings,
+        now: LocalDateTime = LocalDateTime.now(),
+        deleted: Map<String, Long> = emptyMap(),
+        goalUpdatedAt: Long = 0,
+    ): String {
+        val sb = StringBuilder(256 + entries.size * 190 + deleted.size * 60)
         sb.append("{\n")
         sb.append("\"format\": \"").append(FORMAT).append("\",\n")
         sb.append("\"version\": ").append(VERSION).append(",\n")
         sb.append("\"exportedAt\": \"").append(now.truncatedTo(ChronoUnit.SECONDS)).append("\",\n")
         sb.append("\"settings\": ").append(encodeSettings(settings)).append(",\n")
+        sb.append("\"goalUpdated\": ").append(goalUpdatedAt).append(",\n")
+        if (deleted.isNotEmpty()) {
+            sb.append("\"deleted\": [")
+            deleted.toSortedMap().entries.forEachIndexed { i, (id, at) ->
+                sb.append(if (i == 0) "\n" else ",\n")
+                sb.append(JSONObject().put("id", id).put("at", at).toString())
+            }
+            sb.append("\n],\n")
+        }
         sb.append("\"count\": ").append(entries.size).append(",\n")
         sb.append("\"entries\": [")
         entries.forEachIndexed { i, e ->
@@ -108,7 +128,20 @@ object SaveFile {
             settings = root.optJSONObject("settings")?.let(::decodeSettings),
             skipped = skipped,
             exportedAt = root.optString("exportedAt").ifBlank { null },
+            deleted = decodeDeleted(root.optJSONArray("deleted")),
+            goalUpdatedAt = root.optLong("goalUpdated", 0L),
         )
+    }
+
+    private fun decodeDeleted(array: JSONArray?): Map<String, Long> {
+        if (array == null) return emptyMap()
+        val result = HashMap<String, Long>(array.length())
+        for (i in 0 until array.length()) {
+            val item = array.optJSONObject(i) ?: continue
+            val id = item.optString("id")
+            if (id.isNotBlank()) result[id] = maxOf(item.optLong("at"), result[id] ?: 0L)
+        }
+        return result
     }
 
     private fun decodeEntry(o: JSONObject): SleepEntry? = try {
