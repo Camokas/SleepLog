@@ -6,6 +6,7 @@ import dev.sleeplog.data.SleepRepository
 import dev.sleeplog.net.HttpTransport
 import dev.sleeplog.net.UrlTransport
 import dev.sleeplog.sync.DropboxClient
+import dev.sleeplog.sync.EncryptionStore
 import dev.sleeplog.sync.KeystoreVault
 import dev.sleeplog.sync.SyncManager
 import dev.sleeplog.sync.TokenVault
@@ -27,10 +28,12 @@ open class SleepApp : Application() {
     private val transport: HttpTransport by lazy { createTransport() }
 
     val sync: SyncManager by lazy {
+        val syncPrefs = getSharedPreferences("sync", Context.MODE_PRIVATE)
         SyncManager(
             repo = repository,
-            client = DropboxClient(transport, createVault(), DeviceClock),
-            prefs = getSharedPreferences("sync", Context.MODE_PRIVATE),
+            client = DropboxClient(transport, createVault("dropbox"), DeviceClock),
+            encryption = EncryptionStore(syncPrefs, createVault("sync-key")),
+            prefs = syncPrefs,
             scope = appScope,
             clock = DeviceClock,
             io = Dispatchers.IO,
@@ -52,7 +55,8 @@ open class SleepApp : Application() {
     // Replaced in tests, which must not touch the network or the device keystore.
     protected open fun createTransport(): HttpTransport = UrlTransport()
 
-    protected open fun createVault(): TokenVault = KeystoreVault(File(noBackupFilesDir, "dropbox.bin"))
+    protected open fun createVault(name: String): TokenVault =
+        KeystoreVault(File(noBackupFilesDir, "$name.bin"), alias = "sleeplog.$name")
 }
 
 /** The system clock in whatever time zone the phone is in right now, even after travelling. */

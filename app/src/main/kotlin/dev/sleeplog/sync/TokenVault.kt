@@ -13,7 +13,7 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-/** Where the Dropbox keys are kept. They never go into the database, exports or backups. */
+/** Where secrets are kept: sign-in keys and the encryption key. Never in the database, exports or backups. */
 interface TokenVault {
     /** Null when nothing is stored or it can no longer be read. */
     fun read(): String?
@@ -25,7 +25,7 @@ interface TokenVault {
  * A file in the no-backup directory, encrypted with an AES key that lives in the Android
  * Keystore and cannot leave this phone.
  */
-class KeystoreVault(private val file: File) : TokenVault {
+class KeystoreVault(private val file: File, private val alias: String) : TokenVault {
 
     override fun read(): String? = try {
         if (!file.isFile) {
@@ -49,7 +49,7 @@ class KeystoreVault(private val file: File) : TokenVault {
             throw e
         } catch (e: Exception) {
             // Some phones damage Keystore keys; a fresh key only costs a new sign-in.
-            KeyStore.getInstance(PROVIDER).apply { load(null) }.deleteEntry(ALIAS)
+            KeyStore.getInstance(PROVIDER).apply { load(null) }.deleteEntry(alias)
             writeOnce(value)
         }
     }
@@ -77,10 +77,10 @@ class KeystoreVault(private val file: File) : TokenVault {
 
     private fun key(): SecretKey {
         val store = KeyStore.getInstance(PROVIDER).apply { load(null) }
-        (store.getEntry(ALIAS, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
+        (store.getEntry(alias, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, PROVIDER)
         generator.init(
-            KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+            KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
                 .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
                 .setKeySize(256)
@@ -91,7 +91,6 @@ class KeystoreVault(private val file: File) : TokenVault {
 
     private companion object {
         const val PROVIDER = "AndroidKeyStore"
-        const val ALIAS = "sleeplog.dropbox"
         const val TRANSFORMATION = "AES/GCM/NoPadding"
     }
 }

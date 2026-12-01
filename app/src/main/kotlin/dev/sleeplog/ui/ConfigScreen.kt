@@ -165,7 +165,7 @@ fun ConfigScreen(
         }
         item(key = "about") {
             TText(
-                "sleeplog v${BuildConfig.VERSION_NAME}\nбез фоновой работы · интернет только для обновлений и Dropbox\nшрифт JetBrains Mono (OFL)",
+                "SleepLog v${BuildConfig.VERSION_NAME}\nбез фоновой работы · интернет только для обновлений и Dropbox\nшрифт JetBrains Mono (OFL)",
                 color = c.faint,
                 size = 11.sp,
                 align = TextAlign.Center,

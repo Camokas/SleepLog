@@ -40,10 +40,19 @@ data class SyncStatus(
     val question: SyncOutcome.NeedsConfirmation? = null,
     /** The App key to offer when signing in. */
     val appKey: String = "",
+    val encryption: Encryption = Encryption.OFF,
+    /** Encryption is wanted but the key is not here: the password is needed. */
+    val missingKey: Boolean = false,
 ) {
+    val needsPassword: Boolean get() = problem == SyncProblem.NEED_PASSWORD || missingKey
+
     /** Something only the user can fix. Being offline is not. */
     val needsAttention: Boolean
-        get() = linked && (question != null || problem == SyncProblem.REAUTH || problem == SyncProblem.CLOUD_UNREADABLE)
+        get() = linked && (question != null || needsPassword || problem in ATTENTION)
+
+    private companion object {
+        val ATTENTION = setOf(SyncProblem.REAUTH, SyncProblem.CLOUD_UNREADABLE, SyncProblem.CLOUD_PLAINTEXT)
+    }
 }
 
 /**
@@ -54,14 +63,16 @@ data class SyncStatus(
 class SyncManager(
     private val repo: SleepRepository,
     private val client: DropboxClient,
+    private val encryption: EncryptionStore,
     private val prefs: SharedPreferences,
     private val scope: CoroutineScope,
     private val clock: Clock,
     private val io: CoroutineDispatcher,
     private val builtInKey: String = "",
     private val debounceMillis: Long = 2_500,
+    iterations: Int = SyncCrypto.ITERATIONS,
 ) {
-    private val engine = SyncEngine(repo, client, clock, io)
+    private val engine = SyncEngine(repo, client, encryption, clock, io, iterations)
     private val mutex = Mutex()
     @Volatile
     private var pending: Job? = null
@@ -89,6 +100,7 @@ class SyncManager(
                 appKey = account?.appKey ?: prefs.getString(KEY_APP_KEY, null) ?: builtInKey,
             )
         }
+        runCatching { readEncryption() }
     }
 
     // region account
@@ -101,11 +113,29 @@ class SyncManager(
         url
     }
 
-    /** True when the account is connected; the first sync starts right away. */
-    suspend fun finishSignIn(code: String): Boolean {
+    /**
+     * True when the account is connected; the first sync starts right away. With a
+     * [password] nothing is uploaded unencrypted, not even that first time.
+     */
+    suspend fun finishSignIn(code: String, password: String = ""): Boolean {
+        if (password.isNotEmpty() && password.length < SyncCrypto.MIN_PASSWORD) {
+            report(SyncException(SyncProblem.OTHER, "пароль — минимум ${SyncCrypto.MIN_PASSWORD} символов"))
+            return false
+        }
         val connected = guarded {
             mutex.withLock {
-                withContext(io) { client.finishSignIn(code) }
+                withContext(io) {
+                    // Recorded before the account is usable, so nothing readable can slip out.
+                    val before = encryption.mode
+                    if (password.isNotEmpty()) encryption.mode = Encryption.ENABLING
+                    try {
+                        client.finishSignIn(code)
+                    } catch (e: Exception) {
+                        encryption.mode = before
+                        throw e
+                    }
+                    if (password.isNotEmpty()) encryption.forgetKeys()
+                }
                 ready()
                 // A new connection knows nothing about what the cloud holds.
                 repo.setSyncMark(null)
@@ -116,7 +146,7 @@ class SyncManager(
             _status.update {
                 it.copy(linked = true, signingIn = false, problem = null, message = null, question = null, lastSyncAt = null)
             }
-            request()
+            if (password.isEmpty()) request() else usePassword(password)
         }
         return connected
     }
@@ -136,10 +166,12 @@ class SyncManager(
             guarded {
                 mutex.withLock {
                     withContext(io) { client.signOut() }
+                    engine.forgetKeys()
                     ready()
                     repo.setSyncMark(null)
                 }
             }
+            runCatching { readEncryption() }
             _status.update {
                 it.copy(
                     linked = false, signingIn = false, busy = false, lastSyncAt = null,
@@ -211,19 +243,67 @@ class SyncManager(
 
     // endregion
 
+    // region encryption
+
+    /** Switches encryption on, or opens a file encrypted on another device. */
+    fun usePassword(password: String) = thenSync { engine.usePassword(password) }
+
+    fun changePassword(password: String) = thenSync { engine.changePassword(password) }
+
+    fun removePassword() = thenSync { engine.removePassword() }
+
+    fun encryptAgain() = thenSync { engine.encryptAgain() }
+
+    /** Forgotten password: the cloud file is replaced by this phone's data. */
+    fun startOver(password: String?) {
+        scope.launch {
+            exclusive {
+                _status.update { it.copy(question = null) }
+                engine.startOver(password)
+                _events.emit("sync ✓  файл в Dropbox перезаписан")
+            }
+        }
+    }
+
+    private fun thenSync(change: suspend () -> Unit) {
+        scope.launch {
+            exclusive {
+                change()
+                readEncryption()
+                synchronise(null)
+            }
+        }
+    }
+
+    private suspend fun readEncryption() {
+        val (mode, missing) = withContext(io) {
+            val mode = encryption.mode
+            mode to (mode.sealsUploads && encryption.key == null)
+        }
+        _status.update { it.copy(encryption = mode, missingKey = missing) }
+    }
+
+    // endregion
+
     private suspend fun run(resolution: SyncResolution?) {
-        exclusive {
-            // A sync that was waiting its turn must not repeat an unanswered question.
-            when (val outcome = engine.sync(resolution)) {
-                SyncOutcome.UpToDate -> _status.update { it.copy(question = null) }
-                is SyncOutcome.Done -> {
-                    _status.update { it.copy(question = null) }
-                    if (!outcome.local.isEmpty) _events.emit("sync ✓  из Dropbox: ${describe(outcome.local)}")
-                    else if (resolution != null) _events.emit("sync ✓  Dropbox обновлён")
-                }
-                is SyncOutcome.NeedsConfirmation -> _status.update {
-                    it.copy(question = outcome, message = "нужно твоё решение: изменения слишком большие")
-                }
+        exclusive { synchronise(resolution) }
+    }
+
+    private suspend fun synchronise(resolution: SyncResolution?) {
+        val before = withContext(io) { encryption.mode }
+        val outcome = engine.sync(resolution)
+        val after = withContext(io) { encryption.mode }
+        if (before.changing && after == Encryption.ON) _events.emit("sync ✓  файл в Dropbox зашифрован")
+        if (before.changing && after == Encryption.OFF) _events.emit("sync ✓  шифрование выключено")
+        when (outcome) {
+            SyncOutcome.UpToDate -> _status.update { it.copy(question = null) }
+            is SyncOutcome.Done -> {
+                _status.update { it.copy(question = null) }
+                if (!outcome.local.isEmpty) _events.emit("sync ✓  из Dropbox: ${describe(outcome.local)}")
+                else if (resolution != null) _events.emit("sync ✓  Dropbox обновлён")
+            }
+            is SyncOutcome.NeedsConfirmation -> _status.update {
+                it.copy(question = outcome, message = "нужно твоё решение: изменения слишком большие")
             }
         }
     }
@@ -245,6 +325,8 @@ class SyncManager(
             } catch (e: Exception) {
                 report(e)
             } finally {
+                // Shown even after a failure: a half finished switch must be visible.
+                runCatching { readEncryption() }
                 _status.update { it.copy(busy = false) }
             }
         }

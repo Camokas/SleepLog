@@ -11,7 +11,11 @@ import dev.sleeplog.data.SleepRepository
 import dev.sleeplog.data.SyncChoice
 import dev.sleeplog.net.HttpTransport
 import dev.sleeplog.sync.DropboxClient
+import dev.sleeplog.sync.Encryption
+import dev.sleeplog.sync.EncryptionStore
 import dev.sleeplog.sync.SyncEngine
+import dev.sleeplog.sync.Envelope
+import dev.sleeplog.sync.SyncCrypto
 import dev.sleeplog.sync.SyncException
 import dev.sleeplog.sync.SyncManager
 import dev.sleeplog.sync.SyncOutcome
@@ -57,12 +61,16 @@ class SyncTest {
         vault: TokenVault = cloud.signedInVault(),
         transport: HttpTransport = cloud.transport,
     ) {
+        private val prefs = context.getSharedPreferences("crypto-$name", Context.MODE_PRIVATE)
+            .also { it.edit().clear().commit() }
+        val keys = MemoryVault()
+        val encryption = EncryptionStore(prefs, keys)
         val repo = SleepRepository(
             context, scope, clock = clock,
             dbName = "$name.db", backupDir = File(context.filesDir, "backups-$name"),
         )
         val client = DropboxClient(transport, vault, clock, cloud.endpoints, pause = {})
-        val engine = SyncEngine(repo, client, clock, Dispatchers.IO)
+        val engine = SyncEngine(repo, client, encryption, clock, Dispatchers.IO, ITERATIONS)
         val entries get() = (repo.state.value as RepoState.Ready).data.entries
         val settings get() = (repo.state.value as RepoState.Ready).data.settings
         val ids get() = entries.map { it.id }.toSet()
@@ -529,7 +537,10 @@ class SyncTest {
     private fun manager(phone: Phone, name: String): SyncManager {
         val prefs = context.getSharedPreferences(name, Context.MODE_PRIVATE)
         prefs.edit().clear().apply()
-        return SyncManager(phone.repo, phone.client, prefs, scope, clock, Dispatchers.IO, debounceMillis = 150)
+        return SyncManager(
+            phone.repo, phone.client, phone.encryption, prefs, scope, clock, Dispatchers.IO,
+            debounceMillis = 150, iterations = ITERATIONS,
+        )
     }
 
     private fun SyncManager.await(condition: (SyncStatus) -> Boolean): SyncStatus =
@@ -649,4 +660,409 @@ class SyncTest {
     }
 
     // endregion
+
+    // region encryption
+
+    private val password = "correct horse battery"
+
+    private fun Phone.unlock(secret: String) = runBlocking { engine.usePassword(secret) }
+
+    private fun Phone.turnOn(secret: String = password) {
+        unlock(secret)
+        sync()
+    }
+
+    /** The cloud file is sealed and nothing from the log can be read in it. */
+    private fun assertSealed() {
+        val text = String(cloud.file!!)
+        assertNotNull(SyncCrypto.envelope(cloud.file!!))
+        // None of these can occur by chance inside base64: quotes, spaces and dashes are not in it.
+        for (secretText in listOf("\"entries\"", "\"bed\"", "\"wake\"", "TOPSECRET ", "2026-11")) {
+            assertTrue("'$secretText' is readable", secretText !in text)
+        }
+    }
+
+    private fun assertReadable() = assertNull(SyncCrypto.envelope(cloud.file!!))
+
+    private fun Phone.note(back: Long, id: String) = runBlocking {
+        clock.advance(1)
+        repo.save(entry(TODAY.minusDays(back), id = id, note = "TOPSECRET $id", updatedAt = clock.millis()))
+    }
+
+    @Test
+    fun encryptedFromTheStart() {
+        val one = Phone("one")
+        one.note(1, "a")
+        one.turnOn()
+        assertEquals(Encryption.ON, one.encryption.mode)
+        assertSealed()
+        assertEquals(1, cloud.count("/2/files/upload"))
+
+        // Later changes stay sealed, with a fresh nonce each time.
+        val first = SyncCrypto.envelope(cloud.file!!)!!
+        one.note(2, "b")
+        one.sync()
+        assertSealed()
+        val second = SyncCrypto.envelope(cloud.file!!)!!
+        assertTrue(!first.nonce.contentEquals(second.nonce))
+        assertTrue(first.salt.contentEquals(second.salt))
+        assertEquals(SyncOutcome.UpToDate, one.sync())
+        assertEquals(SyncOutcome.UpToDate, one.sync())
+    }
+
+    @Test
+    fun anExistingReadableFileIsSealedEvenWithNothingNew() {
+        val one = Phone("one")
+        one.note(1, "a")
+        one.sync()
+        assertReadable()
+        one.turnOn()
+        assertSealed()
+        assertEquals(Encryption.ON, one.encryption.mode)
+    }
+
+    @Test
+    fun anotherPhoneNeedsTheRightPassword() {
+        val one = Phone("one")
+        one.note(1, "a")
+        one.turnOn()
+        val two = Phone("two")
+        two.note(2, "b")
+        val before = cloud.file!!.copyOf()
+        failsWith(SyncProblem.NEED_PASSWORD) { two.sync() }
+        assertTrue(failsWith(SyncProblem.NEED_PASSWORD) { two.unlock("wrong password") }.contains("не подходит"))
+        // Wrong password: still nothing written, nothing taken.
+        failsWith(SyncProblem.NEED_PASSWORD) { two.sync() }
+        assertTrue(before.contentEquals(cloud.file!!))
+        assertEquals(setOf("b"), two.ids)
+
+        two.turnOn()
+        assertEquals(setOf("a", "b"), two.ids)
+        assertSealed()
+        one.sync()
+        assertEquals(one.entries, two.entries)
+    }
+
+    @Test
+    fun theSamePasswordTypedInAnotherUnicodeFormWorks() {
+        val one = Phone("one")
+        one.note(1, "a")
+        // "й" as one letter on one keyboard, as two code points on another.
+        one.turnOn("пароль-й-123")
+        val two = Phone("two")
+        two.turnOn("пароль-\u0438\u0306-123")
+        assertEquals(setOf("a"), two.ids)
+    }
+
+    @Test
+    fun changingThePasswordAsksOtherPhones() {
+        val one = Phone("one")
+        one.note(1, "a")
+        one.turnOn()
+        val two = Phone("two")
+        two.turnOn()
+
+        runBlocking { one.engine.changePassword("brand new secret") }
+        one.sync()
+        assertEquals(Encryption.ON, one.encryption.mode)
+        assertNull(one.encryption.previousKey)
+        two.note(2, "b")
+        assertTrue(failsWith(SyncProblem.NEED_PASSWORD) { two.sync() }.contains("изменён"))
+        failsWith(SyncProblem.NEED_PASSWORD) { two.unlock(password) }
+        two.turnOn("brand new secret")
+        one.sync()
+        assertEquals(setOf("a", "b"), one.ids)
+        assertSealed()
+    }
+
+    @Test
+    fun anInterruptedPasswordChangeFinishesLater() {
+        var down = false
+        val flaky = HttpTransport { if (down) throw IOException("offline") else cloud.transport.execute(it) }
+        val one = Phone("one", transport = flaky)
+        one.note(1, "a")
+        one.turnOn()
+        down = true
+        runBlocking { one.engine.changePassword("brand new secret") }
+        failsWith(SyncProblem.OFFLINE) { one.sync() }
+        // Changed again while still offline: the key the cloud uses must be kept.
+        runBlocking { one.engine.changePassword("third secret here") }
+        down = false
+        one.sync()
+        assertEquals(Encryption.ON, one.encryption.mode)
+        val two = Phone("two")
+        two.turnOn("third secret here")
+        assertEquals(setOf("a"), two.ids)
+    }
+
+    @Test
+    fun switchingOffIsNotSilentlyFollowedOrUndone() {
+        val one = Phone("one")
+        one.note(1, "a")
+        one.turnOn()
+        val two = Phone("two")
+        two.turnOn()
+
+        runBlocking { one.engine.removePassword() }
+        one.sync()
+        assertEquals(Encryption.OFF, one.encryption.mode)
+        assertNull(one.keys.read())
+        assertReadable()
+
+        two.note(2, "b")
+        failsWith(SyncProblem.CLOUD_PLAINTEXT) { two.sync() }
+        assertReadable()
+        assertEquals(1, cloudSave().entries.size)
+
+        // The second phone may seal it again...
+        runBlocking { two.engine.encryptAgain() }
+        two.sync()
+        assertSealed()
+        // ...which the first notices, and follows only with the password.
+        failsWith(SyncProblem.NEED_PASSWORD) { one.sync() }
+        one.turnOn()
+        assertEquals(setOf("a", "b"), one.ids)
+
+        // Or give up encryption too.
+        runBlocking { two.engine.removePassword() }
+        two.sync()
+        failsWith(SyncProblem.CLOUD_PLAINTEXT) { one.sync() }
+        runBlocking { one.engine.removePassword() }
+        one.sync()
+        assertEquals(Encryption.OFF, one.encryption.mode)
+        assertReadable()
+    }
+
+    @Test
+    fun aLostKeyNeverLeadsToAReadableUpload() {
+        val one = Phone("one")
+        one.note(1, "a")
+        one.turnOn()
+        one.keys.clear()
+        one.note(2, "b")
+        val sealed = cloud.file!!.copyOf()
+        failsWith(SyncProblem.NEED_PASSWORD) { one.sync() }
+        assertTrue(sealed.contentEquals(cloud.file!!))
+        // Even if the cloud file is gone.
+        cloud.file = null
+        failsWith(SyncProblem.NEED_PASSWORD) { one.sync() }
+        failsWith(SyncProblem.NEED_PASSWORD) { runBlocking { one.engine.overwriteCloud() } }
+        assertNull(cloud.file)
+        one.turnOn("any new password")
+        assertSealed()
+    }
+
+    @Test
+    fun aFailedSwitchOnNeverLeadsToAReadableUpload() {
+        var down = true
+        val flaky = HttpTransport { if (down) throw IOException("offline") else cloud.transport.execute(it) }
+        val one = Phone("one", transport = flaky)
+        one.note(1, "a")
+        failsWith(SyncProblem.OFFLINE) { one.unlock(password) }
+        down = false
+        failsWith(SyncProblem.NEED_PASSWORD) { one.sync() }
+        assertNull(cloud.file)
+        one.turnOn()
+        assertSealed()
+    }
+
+    @Test
+    fun givingUpAFailedSwitchOnLosesNothing() {
+        val one = Phone("one")
+        one.note(1, "a")
+        one.sync()
+        val two = Phone("two")
+        two.note(2, "b")
+        // Encryption wished for, but no key yet; the cloud file is still readable.
+        two.encryption.mode = Encryption.ENABLING
+        failsWith(SyncProblem.NEED_PASSWORD) { two.sync() }
+        runBlocking { two.engine.removePassword() }
+        two.sync()
+        assertEquals(Encryption.OFF, two.encryption.mode)
+        assertEquals(setOf("a", "b"), two.ids)
+        assertEquals(2, cloudSave().entries.size)
+        // The same wish cannot open or overwrite an encrypted file.
+        one.turnOn()
+        val three = Phone("three")
+        three.encryption.mode = Encryption.ON
+        val sealed = cloud.file!!.copyOf()
+        runBlocking { three.engine.removePassword() }
+        failsWith(SyncProblem.NEED_PASSWORD) { three.sync() }
+        assertTrue(sealed.contentEquals(cloud.file!!))
+    }
+
+    @Test
+    fun aShortPasswordIsRefusedAndChangesNothing() {
+        val one = Phone("one")
+        failsWith(SyncProblem.OTHER) { one.unlock("short") }
+        assertEquals(Encryption.OFF, one.encryption.mode)
+    }
+
+    @Test
+    fun aForgottenPasswordCanBeReplacedFromThePhone() {
+        val one = Phone("one")
+        one.note(1, "a")
+        one.turnOn()
+        val two = Phone("two")
+        two.note(2, "b")
+        failsWith(SyncProblem.NEED_PASSWORD) { two.sync() }
+        runBlocking { two.engine.startOver("replacement secret") }
+        assertSealed()
+        failsWith(SyncProblem.NEED_PASSWORD) { one.sync() }
+        one.turnOn("replacement secret")
+        // The first phone puts its records back.
+        two.sync()
+        assertEquals(setOf("a", "b"), two.ids)
+
+        runBlocking { two.engine.startOver(null) }
+        assertReadable()
+        assertEquals(Encryption.OFF, two.encryption.mode)
+    }
+
+    @Test
+    fun anEncryptedFileThatWasTamperedWithIsRefused() {
+        val one = Phone("one")
+        one.note(1, "a")
+        one.turnOn()
+        val good = String(cloud.file!!)
+        val data = good.substringAfter("\"data\": \"").substringBefore('"')
+        val flipped = (if (data.first() == 'A') "B" else "A") + data.drop(1)
+        for (bad in listOf(
+            good.replace(data, flipped),
+            good.replace("\"iterations\": $ITERATIONS", "\"iterations\": 1"),
+            good.replace("\"iterations\": $ITERATIONS", "\"iterations\": 2000000000"),
+            good.replace("AES-256-GCM", "none"),
+            good.replace(data, "!!!"),
+        )) {
+            cloud.put(bad.toByteArray())
+            one.note(3, "c")
+            failsWith(SyncProblem.CLOUD_UNREADABLE) { one.sync() }
+            assertEquals(bad, String(cloud.file!!))
+        }
+        runBlocking { one.engine.overwriteCloud() }
+        assertSealed()
+        assertEquals(SyncOutcome.UpToDate, one.sync())
+    }
+
+    @Test
+    fun theHeaderIsAuthenticated() {
+        val key = SyncCrypto.derive(password, SyncCrypto.newSalt(), ITERATIONS)
+        val file = SyncCrypto.encrypt("data".toByteArray(), key)
+        val envelope = SyncCrypto.envelope(file)!!
+        assertEquals("data", String(SyncCrypto.decrypt(envelope, key)!!))
+        val otherSalt = Envelope(envelope.iterations, SyncCrypto.newSalt(), envelope.nonce, envelope.data)
+        assertNull(SyncCrypto.decrypt(otherSalt, key))
+        // 1.0 and 1.1 see a newer format, and the import screen explains what the file is.
+        assertEquals(2, org.json.JSONObject(String(file)).getInt("version"))
+        try {
+            SaveFile.decode(String(file))
+            fail("must not import an encrypted file")
+        } catch (e: dev.sleeplog.data.SaveFileException) {
+            assertTrue(e.message!!.contains("зашифрованный"))
+        }
+    }
+
+    @Test
+    fun keyDerivationMatchesThePublishedPbkdf2Values() {
+        // RFC 7914 section 11: PBKDF2-HMAC-SHA256 ("passwd", "salt", 1 iteration), first 32 bytes.
+        val key = SyncCrypto.derive("passwd", "salt".toByteArray(), 1)
+        assertEquals(
+            "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc",
+            key.key.joinToString("") { "%02x".format(it) },
+        )
+    }
+
+    @Test
+    fun largeChangesAreStillAskedAboutWhileSwitchingOn() {
+        val one = Phone("one")
+        one.fill(20)
+        one.sync()
+        runBlocking { one.repo.deleteAll() }
+        one.unlock(password)
+        val question = one.sync() as SyncOutcome.NeedsConfirmation
+        assertReadable()
+        assertEquals(Encryption.ENABLING, one.encryption.mode)
+        one.sync(SyncResolution(question.rev, SyncChoice.CLOUD))
+        assertEquals(20, one.entries.size)
+        assertSealed()
+        assertEquals(Encryption.ON, one.encryption.mode)
+    }
+
+    @Test
+    fun randomUseOfTwoEncryptedPhonesConverges() {
+        val one = Phone("one")
+        val two = Phone("two")
+        one.turnOn()
+        two.turnOn()
+        val random = Random(7)
+        repeat(60) {
+            val phone = if (random.nextBoolean()) one else two
+            when (random.nextInt(8)) {
+                in 0..3 -> phone.note(random.nextInt(10).toLong().also { }, "r${random.nextInt(10)}")
+                4 -> phone.entries.randomOrNull(random)?.let { phone.remove(it.id) }
+                else -> {
+                    val outcome = phone.sync()
+                    if (outcome is SyncOutcome.NeedsConfirmation) phone.sync(SyncResolution(outcome.rev, SyncChoice.MERGE))
+                }
+            }
+        }
+        listOf(one, two, one).forEach {
+            val outcome = it.sync()
+            if (outcome is SyncOutcome.NeedsConfirmation) it.sync(SyncResolution(outcome.rev, SyncChoice.MERGE))
+        }
+        assertEquals(one.entries, two.entries)
+        assertSealed()
+    }
+
+    @Test
+    fun connectingWithAPasswordNeverUploadsReadableData() {
+        val phone = Phone("one", vault = MemoryVault())
+        phone.note(1, "a")
+        val sync = manager(phone, "p6")
+        val uploads = java.util.Collections.synchronizedList(ArrayList<ByteArray>())
+        val url = runBlocking { sync.startSignIn("testappkey12345") }!!
+        cloud.challenge = url.substringAfter("code_challenge=").substringBefore('&')
+        // A wrong code must not leave encryption half switched on.
+        assertEquals(false, runBlocking { sync.finishSignIn("wrong", password) })
+        assertEquals(Encryption.OFF, phone.encryption.mode)
+        assertTrue(runBlocking { sync.finishSignIn("good-code", password) })
+        sync.onForeground()
+        val status = sync.await { it.encryption == Encryption.ON && !it.busy && it.lastSyncAt != null }
+        assertEquals(false, status.needsAttention)
+        cloud.requests.filter { it.path == "/2/files/upload" }.forEach { uploads.add(it.body) }
+        assertTrue(uploads.isNotEmpty())
+        assertTrue(uploads.all { SyncCrypto.envelope(it) != null })
+
+        // Signing out forgets the key but not the wish to encrypt.
+        sync.disconnect()
+        sync.await { !it.linked }
+        assertNull(phone.keys.read())
+        assertEquals(Encryption.ON, phone.encryption.mode)
+    }
+
+    @Test
+    fun theManagerAsksForThePasswordAndAcceptsIt() {
+        val one = Phone("one")
+        one.note(1, "a")
+        one.turnOn()
+        val two = Phone("two")
+        val sync = manager(two, "p7")
+        sync.await { it.linked }
+        sync.request()
+        val asked = sync.await { it.needsPassword && !it.busy }
+        assertTrue(asked.needsAttention)
+        sync.usePassword("wrong password")
+        sync.await { !it.busy && it.message?.contains("не подходит") == true }
+        sync.usePassword(password)
+        until { two.entries.size == 1 }
+        val done = sync.await { !it.busy && it.encryption == Encryption.ON }
+        assertEquals(false, done.needsPassword)
+    }
+
+    // endregion
+
+    private companion object {
+        /** The real cost is higher; the smallest accepted one keeps the tests quick. */
+        const val ITERATIONS = 100_000
+    }
 }

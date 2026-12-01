@@ -293,11 +293,21 @@ class SleepViewModel(
         viewModelScope.launch { sync.startSignIn(appKey)?.let(open) }
     }
 
-    fun finishSignIn(code: String) {
+    fun finishSignIn(code: String, password: String) {
         viewModelScope.launch {
-            if (sync.finishSignIn(code)) show("Dropbox подключён ✓")
+            if (sync.finishSignIn(code, password)) show("Dropbox подключён ✓")
         }
     }
+
+    fun usePassword(password: String) = sync.usePassword(password)
+
+    fun changePassword(password: String) = sync.changePassword(password)
+
+    fun removePassword() = sync.removePassword()
+
+    fun encryptAgain() = sync.encryptAgain()
+
+    fun startOver(password: String?) = sync.startOver(password)
 
     fun cancelSignIn() = sync.cancelSignIn()
 
@@ -416,7 +426,7 @@ class SleepViewModel(
                 val n = input.read(buffer)
                 if (n < 0) break
                 out.write(buffer, 0, n)
-                if (out.size() > MAX_FILE_BYTES) throw SaveFileException("файл слишком большой для сохранения sleeplog")
+                if (out.size() > MAX_FILE_BYTES) throw SaveFileException("файл слишком большой для сохранения SleepLog")
             }
             return out.toString("UTF-8")
         }

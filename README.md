@@ -37,7 +37,8 @@ Log a night in a few seconds, then see charts, stability, debt and slumps.
 - Slump periods, and how sleep length and bedtime relate to how you feel
 
 **Sync and updates**
-- Optional two-way sync through your own Dropbox, set up like Obsidian's Remotely Save
+- Optional two-way sync through your own Dropbox, set up like Obsidian's Remotely Save,
+  with optional password encryption
 - A reminder when a newer release appears on GitHub, with the notes and a download link
 
 **Comfort**
@@ -65,7 +66,7 @@ The only permission is `INTERNET`, used while the app is open for two things:
 | What | When | Sent |
 |---|---|---|
 | `api.github.com`, latest release | on opening, at most every 6 hours, or on demand; can be switched off | nothing about you |
-| Dropbox, one file | only after you connect it: on opening, after changes, on demand | your sleep log, to your own account |
+| Dropbox, one file | only after you connect it: on opening, after changes, on demand | your sleep log, to your own account, encrypted if you set a password |
 
 ## Dropbox sync
 
@@ -91,8 +92,28 @@ How it protects the log:
 - An unreadable or newer-format cloud file is never overwritten without asking.
 - Closed means closed: there are no timers or background jobs.
 
-The file in Dropbox is not encrypted. Signing in uses OAuth 2 with PKCE; the keys are stored
-on the phone, encrypted with the Android Keystore.
+Signing in uses OAuth 2 with PKCE; the keys are stored on the phone, encrypted with the
+Android Keystore.
+
+### Encryption
+
+Optional, and off until you choose a password (when connecting, or later in `cfg`).
+
+- The file is encrypted on the phone with **AES-256-GCM**. The key is derived from your password
+  with **PBKDF2-HMAC-SHA256**, 600,000 iterations and a random salt. Only Android's own
+  cryptography is used.
+- The password is never stored. The phone keeps the derived key, protected by the Android
+  Keystore. Enter the same password on your other devices.
+- Tampering with any part of the file, header included, is detected.
+- While encryption is on, the app never uploads a readable file: not when the key is lost, not
+  when switching on failed halfway, and not over a readable file somebody else left there
+  without asking you.
+- **A forgotten password cannot be recovered.** The records on your phone are unaffected, and
+  you can replace the cloud file from the phone.
+- Not covered: the records on the phone, exports, CSV and local snapshots. Dropbox can still see
+  that the file exists, its size and when it changes. Readable versions uploaded before you
+  switched encryption on stay in Dropbox's version history.
+- Every synchronised device needs version 1.2.0 or newer.
 
 <details>
 <summary>Save file format</summary>
@@ -112,9 +133,19 @@ on the phone, encrypted with the Android Keystore.
 }
 ```
 
+With encryption on, the Dropbox file is an envelope around this document instead:
+
+```json
+{"format":"sleeplog","version":2,"cipher":"AES-256-GCM","kdf":"PBKDF2-HMAC-SHA256",
+ "iterations":600000,"salt":"…","nonce":"…","data":"…"}
+```
+
+The header fields `format|version|cipher|kdf|iterations|salt` joined with `|` are the
+additional authenticated data; `data` is ciphertext followed by the 16-byte tag.
+
 `date` is the day you woke up. `sleepy` and `rested` are `0..10` or `null`. `deleted` and
-`goalUpdated` are used by sync and are optional. The Dropbox file has the same format, so it can
-also be imported by hand.
+`goalUpdated` are used by sync and are optional. An unencrypted Dropbox file has the same
+format, so it can also be imported by hand.
 
 </details>
 
@@ -180,7 +211,7 @@ Kotlin and Jetpack Compose with a custom terminal-style UI kit (no Material), ch
 app/src/main/kotlin/dev/sleeplog/
   core/    model, statistics, merging (pure Kotlin)
   data/    database, save file, backups
-  sync/    Dropbox sign-in, API client, sync engine
+  sync/    Dropbox sign-in, API client, sync engine, encryption
   update/  release check
   net/     HttpURLConnection wrapper
   ui/      screens, charts, terminal widgets

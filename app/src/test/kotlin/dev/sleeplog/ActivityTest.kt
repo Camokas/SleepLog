@@ -29,7 +29,7 @@ import org.robolectric.annotation.Config
 /** The real application, but without a network or the device keystore. */
 class OfflineSleepApp : SleepApp() {
     override fun createTransport(): HttpTransport = OfflineTransport
-    override fun createVault(): TokenVault = MemoryVault()
+    override fun createVault(name: String): TokenVault = MemoryVault()
 }
 
 /** The real activity with the real application wiring and the default ViewModel factory. */

@@ -19,6 +19,10 @@ enum class SyncProblem {
     REAUTH,
     /** The file in the cloud cannot be read. */
     CLOUD_UNREADABLE,
+    /** The cloud file is encrypted and this phone has no matching password. */
+    NEED_PASSWORD,
+    /** Encryption is on here, but the cloud file is readable. */
+    CLOUD_PLAINTEXT,
     OTHER,
 }
 

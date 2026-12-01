@@ -97,7 +97,10 @@ object SaveFile {
             throw SaveFileException("файл повреждён или это не JSON")
         }
         if (root.optString("format") != FORMAT) {
-            throw SaveFileException("это не файл сохранения sleeplog")
+            throw SaveFileException("это не файл сохранения SleepLog")
+        }
+        if (root.has("cipher")) {
+            throw SaveFileException("это зашифрованный файл синхронизации — он открывается через Dropbox sync с паролем")
         }
         val version = root.optInt("version", 0)
         if (version < 1) throw SaveFileException("в файле не указана версия")

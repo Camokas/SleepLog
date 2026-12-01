@@ -38,6 +38,9 @@ import dev.sleeplog.data.SaveFile
 import dev.sleeplog.data.SleepRepository
 import dev.sleeplog.sync.DropboxClient
 import dev.sleeplog.sync.DropboxEndpoints
+import dev.sleeplog.sync.Encryption
+import dev.sleeplog.sync.EncryptionStore
+import dev.sleeplog.sync.SyncCrypto
 import dev.sleeplog.sync.SyncManager
 import dev.sleeplog.update.UpdateManager
 import dev.sleeplog.ui.AppRoot
@@ -118,10 +121,10 @@ class UiTest {
             fake?.endpoints ?: DropboxEndpoints(),
             pause = {},
         )
+        val syncPrefs = context.getSharedPreferences("sync-ui", android.content.Context.MODE_PRIVATE)
         sync = SyncManager(
-            repo, client,
-            context.getSharedPreferences("sync-ui", android.content.Context.MODE_PRIVATE),
-            scope, clock, Dispatchers.IO, debounceMillis = 100,
+            repo, client, EncryptionStore(syncPrefs, MemoryVault()), syncPrefs,
+            scope, clock, Dispatchers.IO, debounceMillis = 100, iterations = 100_000,
         )
         val updates = UpdateManager(
             github,
@@ -142,8 +145,30 @@ class UiTest {
 
     private val entries get() = (repo.state.value as RepoState.Ready).data.entries
 
+    /** The test thread is the main thread: dialogs and posted work need it to be idled. */
+    private fun idleMain() = org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+
+    /** A message at the bottom of the screen covers the lowest buttons until it goes away. */
+    private fun dismissToast() {
+        idleMain()
+        rule.runOnIdle { vm.toast.value?.let { vm.toastShown(it.id) } }
+        waitGone("toast")
+    }
+
+    /** Scrolls to a button of the settings screen and taps it. */
+    private fun tapSetting(node: androidx.compose.ui.test.SemanticsNodeInteraction) {
+        dismissToast()
+        node.performScrollTo().performClick()
+        rule.waitForIdle()
+        idleMain()
+        rule.waitForIdle()
+    }
+
     private fun waitFor(tag: String) {
-        rule.waitUntil(15_000) { rule.onAllNodesWithTag(tag, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+        rule.waitUntil(15_000) {
+            idleMain()
+            rule.onAllNodesWithTag(tag, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+        }
     }
 
     private fun waitGone(tag: String) {
@@ -658,10 +683,83 @@ class UiTest {
 
         tab("cfg")
         scrollTo("отключить Dropbox")
-        rule.onNodeWithText("отключить Dropbox").performClick()
+        tapSetting(rule.onNodeWithText("отключить Dropbox"))
         rule.onNodeWithText("отключить").performClick()
         waitData { !vm.syncStatus.value.linked }
         assertEquals(before + 1, entries.size)
+    }
+
+    @Test
+    fun encryptionThroughTheScreen() {
+        val fake = FakeDropbox().also { dropbox = it }
+        vault = fake.signedInVault()
+        launch(history = sampleHistory(10))
+        waitData { fake.file != null && !vm.syncStatus.value.busy }
+        assertNull(SyncCrypto.envelope(fake.file!!))
+        fun settled(mode: Encryption) = waitData {
+            val s = vm.syncStatus.value
+            !s.busy && s.encryption == mode && !s.needsPassword
+        }
+        fun type(tag: String, text: String) {
+            // A dialog is a window of its own and appears a frame later.
+            waitFor(tag)
+            rule.onNodeWithTag(tag).performScrollTo().performTextInput(text)
+        }
+        fun submit() {
+            rule.onNodeWithTag("password-submit").performScrollTo().performClick()
+            rule.waitForIdle()
+        }
+        tab("cfg")
+        scrollTo("включить шифрование")
+        tapSetting(rule.onNodeWithTag("enable-encryption"))
+        type("password", "secret passphrase")
+        rule.onNodeWithTag("password-submit").assertIsNotEnabled()
+        type("password-repeat", "secret passphrase")
+        screenShot("76-password-new")
+        submit()
+        settled(Encryption.ON)
+        assertTrue(SyncCrypto.envelope(fake.file!!) != null)
+        scrollTo("сменить пароль")
+        shot("59-cfg-encrypted")
+
+        tapSetting(rule.onNodeWithTag("change-password"))
+        type("password", "another passphrase")
+        type("password-repeat", "another passphrase")
+        val before = SyncCrypto.envelope(fake.file!!)!!.salt
+        submit()
+        waitData { !SyncCrypto.envelope(fake.file!!)!!.salt.contentEquals(before) && !vm.syncStatus.value.busy }
+
+        scrollTo("сменить пароль")
+        tapSetting(rule.onNodeWithTag("disable-encryption"))
+        screenShot("77-decrypt-confirm")
+        rule.onAllNodes(hasText("выключить")).let { nodes ->
+            // The dialog's button is the last one with this label.
+            nodes[nodes.fetchSemanticsNodes().size - 1].performClick()
+        }
+        settled(Encryption.OFF)
+        assertNull(SyncCrypto.envelope(fake.file!!))
+    }
+
+    @Test
+    fun anEncryptedCloudAsksForThePasswordOnScreen() {
+        val fake = FakeDropbox().also { dropbox = it }
+        vault = fake.signedInVault()
+        val key = SyncCrypto.derive("secret passphrase", SyncCrypto.newSalt(), 100_000)
+        val theirs = listOf(dev.sleeplog.entry(TODAY.minusDays(100), id = "from-cloud"))
+        fake.put(SyncCrypto.encrypt(SaveFile.encode(theirs, dev.sleeplog.core.Settings()).toByteArray(), key))
+        launch(history = sampleHistory(10))
+        val count = entries.size
+        waitData { vm.syncStatus.value.needsPassword && !vm.syncStatus.value.busy }
+        waitFor("sync-attention")
+        rule.onNodeWithTag("sync-attention").performClick()
+        scrollTo("забыл пароль")
+        shot("59b-cfg-need-password")
+        tapSetting(rule.onNodeWithTag("enter-password"))
+        rule.onNodeWithTag("password").performTextInput("secret passphrase")
+        screenShot("78-password-unlock")
+        rule.onNodeWithTag("password-submit").performScrollTo().performClick()
+        waitData { entries.size == count + 1 && !vm.syncStatus.value.busy }
+        waitData { vm.syncStatus.value.encryption == Encryption.ON && !vm.syncStatus.value.needsPassword }
     }
 
     @Test

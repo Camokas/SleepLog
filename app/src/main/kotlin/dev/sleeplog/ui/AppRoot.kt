@@ -194,6 +194,8 @@ private fun Main(vm: SleepViewModel, state: ReadyState) {
     var updateShown by rememberSaveable { mutableStateOf(false) }
     var confirmDisconnect by rememberSaveable { mutableStateOf(false) }
     var confirmOverwrite by rememberSaveable { mutableStateOf(false) }
+    var passwordPurpose by rememberSaveable { mutableStateOf<PasswordPurpose?>(null) }
+    var confirmDecrypt by rememberSaveable { mutableStateOf(false) }
 
     val openNew: (LocalDate) -> Unit = { route = EditorRoute.new(it) }
     val openEdit: (String) -> Unit = { route = EditorRoute.edit(it) }
@@ -245,6 +247,9 @@ private fun Main(vm: SleepViewModel, state: ReadyState) {
             setAuto = vm::setAutoSync,
             overwriteCloud = { confirmOverwrite = true },
             disconnect = { confirmDisconnect = true },
+            password = { passwordPurpose = it },
+            disableEncryption = { confirmDecrypt = true },
+            encryptAgain = vm::encryptAgain,
         )
     }
     val updateActions = remember(vm) {
@@ -408,6 +413,38 @@ private fun Main(vm: SleepViewModel, state: ReadyState) {
                 vm.disconnectDropbox()
             },
             onDismiss = { confirmDisconnect = false },
+        )
+    }
+    passwordPurpose?.let { purpose ->
+        PasswordDialog(
+            purpose = purpose,
+            onSubmit = { password ->
+                passwordPurpose = null
+                when (purpose) {
+                    PasswordPurpose.ENABLE, PasswordPurpose.UNLOCK -> vm.usePassword(password)
+                    PasswordPurpose.CHANGE -> vm.changePassword(password)
+                    PasswordPurpose.FORGOT -> vm.startOver(password)
+                }
+            },
+            onWithout = {
+                passwordPurpose = null
+                vm.startOver(null)
+            },
+            onDismiss = { passwordPurpose = null },
+        )
+    }
+    if (confirmDecrypt) {
+        ConfirmDialog(
+            title = "decrypt",
+            message = "Выключить шифрование? Файл в Dropbox станет читаемым для всех, у кого есть доступ к аккаунту. " +
+                "Другие устройства переспросят, прежде чем писать в него.",
+            confirm = "выключить",
+            danger = true,
+            onConfirm = {
+                confirmDecrypt = false
+                vm.removePassword()
+            },
+            onDismiss = { confirmDecrypt = false },
         )
     }
     if (confirmOverwrite) {
